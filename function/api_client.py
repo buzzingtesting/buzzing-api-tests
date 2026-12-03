@@ -1,6 +1,8 @@
+import json
 import logging
 import time
 from contextvars import ContextVar
+from re import fullmatch
 
 import httpx
 
@@ -14,7 +16,7 @@ PREVIEW_SUBMIT_ALERT_REASONS = {
     "trade-service unavailable, request result unknown, do not replay": "订单结果未知，请回查原单",
     "Could not add funds. Please try again.": "Polymarket pUSD 补资未就绪",
 }
-preview_submit_alert_handler = ContextVar("preview_submit_alert_handler", default=None)
+preview_submit_error_handler = ContextVar("preview_submit_error_handler", default=None)
 order_write_started = ContextVar("order_write_started", default=False)
 
 
@@ -63,31 +65,62 @@ def request(client, method, path, *, operation, **kwargs):
         response.status_code,
         (time.monotonic() - started) * 1000,
     )
-    on_alert = preview_submit_alert_handler.get()
-    if (on_alert is not None and method == "POST" and path == ORDER_SUBMIT_PATH
-            and response.status_code == 500 and get_environment() == "preview"):
-        _report_preview_submit_error(response, operation, kwargs.get("json"), on_alert)
+    if method == "POST" and path == ORDER_SUBMIT_PATH and get_environment() == "preview":
+        _report_preview_submit_error(response, operation, kwargs.get("json"))
     return response
 
 
-def _report_preview_submit_error(response, operation, payload, on_alert):
+def _submit_log_value(*values):
+    for value in values:
+        if type(value) is int or (isinstance(value, str) and fullmatch(r"[A-Za-z0-9_-]{1,128}", value)):
+            return value
+    return None
+
+
+def _report_preview_submit_error(response, operation, payload):
     try:
         body = response.json()
     except ValueError:
-        return
+        body = {}
     if not isinstance(body, dict):
+        body = {}
+    metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    result = body.get("data") if isinstance(body.get("data"), dict) else body
+    legs = result.get("results")
+    rejected_legs = [
+        {"request_index": _submit_log_value(leg.get("request_index")),
+         "error_code": _submit_log_value(leg.get("error_code"))}
+        for leg in legs
+        if isinstance(leg, dict) and leg.get("success") is False
+    ] if isinstance(legs, list) else []
+    if response.is_success and not rejected_legs:
         return
-    metadata = body.get("metadata")
-    message = body.get("message")
-    if (body.get("code") != 500 or body.get("reason") != "INTERNAL"
-            or not isinstance(message, str) or message not in PREVIEW_SUBMIT_ALERT_REASONS
-            or not isinstance(metadata, dict) or metadata.get("biz_code") not in ("1002", 1002)):
-        return
+
+    headers = response.headers
     details = {
         "endpoint": ORDER_SUBMIT_PATH, "operation": operation, "http_status": response.status_code,
-        "code": body["code"], "reason": body["reason"], "biz_code": metadata["biz_code"], "message": message,
-        "alert_reason": PREVIEW_SUBMIT_ALERT_REASONS[message],
+        "code": _submit_log_value(body.get("code")),
+        "reason": _submit_log_value(body.get("reason")),
+        "biz_code": _submit_log_value(metadata.get("biz_code"), body.get("biz_code")),
+        "error_code": _submit_log_value(body.get("error_code"), metadata.get("error_code")),
+        "request_id": _submit_log_value(headers.get("x-request-id"), metadata.get("request_id"),
+                                        body.get("request_id"), body.get("requestId")),
+        "trace_id": _submit_log_value(headers.get("x-trace-id"), headers.get("x-b3-traceid"),
+                                      metadata.get("trace_id"), body.get("trace_id"), body.get("traceId")),
+        "traceparent": _submit_log_value(headers.get("traceparent")),
+        "cf_ray": _submit_log_value(headers.get("cf-ray")),
     }
-    if isinstance(payload, dict) and isinstance(payload.get("plan_id"), str):
-        details["plan_id"] = payload["plan_id"]
-    on_alert(details)
+    if isinstance(payload, dict):
+        details["plan_id"] = _submit_log_value(payload.get("plan_id"))
+    if rejected_legs:
+        details["rejected_legs"] = rejected_legs
+
+    message = body.get("message")
+    if (response.status_code == 500 and body.get("code") == 500 and body.get("reason") == "INTERNAL"
+            and metadata.get("biz_code") in ("1002", 1002)
+            and isinstance(message, str) and message in PREVIEW_SUBMIT_ALERT_REASONS):
+        details.update(message=message, alert_reason=PREVIEW_SUBMIT_ALERT_REASONS[message])
+
+    logger.warning("Preview submit 错误 %s", json.dumps(details, ensure_ascii=False))
+    if on_error := preview_submit_error_handler.get():
+        on_error(details)

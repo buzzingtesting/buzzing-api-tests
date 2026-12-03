@@ -44,7 +44,7 @@
 | [market_order](testcase/market_order) | 市价单 | 自营与 Polymarket 市价买卖、分两笔卖出、成交确认、持仓和资金对账。 |
 | [limit_order](testcase/limit_order) | 限价单 | 限价买卖、同计划重放、零成交撤单、部分成交撤余单、Cash/Credit 出资、余额与份额不足、本人历史和逻辑订单筛选。 |
 | [position](testcase/position) | Position 持仓 | 查询未平和已关闭持仓，校验账号归属、字段、分页和空列表。 |
-| [settlement](testcase/settlement) | 市场争议与结算 | 日常核对结算历史、已结算持仓的领取状态，以及争议中市场的再次发起资格。公示窗内的争议资格用例在发版回归时手动运行。 |
+| [settlement](testcase/settlement) | 市场争议与结算 | 日常核对结算历史、已结算持仓的领取状态、无持仓时的争议资格和争议中市场的再次发起资格。公示窗内的匿名与有持仓资格用例在发版回归时手动运行。 |
 | [rewards](testcase/rewards) | Rewards | M06 好友进度检查与模拟、日期工具准备与测试发奖、已完成场景重置、普通任务、好友绑定、真实跨日和重投对账。 [运行说明](docs/m06-rewards.md) |
 | [M06 Rewards 离线用例](offline_tests) | — | 覆盖好友进度、普通任务、跨日、测试发奖、Credit 与 Inbox 对账、重放幂等和续跑。执行 `python -m pytest offline_tests -q`。 |
 
@@ -111,9 +111,9 @@ Gmail 的 `gmail_password_env` 填应用专用密码对应的变量名。本地 
 
 **手动执行**在 [Actions → Buzzing API scenarios](https://github.com/buzzingtesting/buzzing-api-tests/actions/workflows/check-framework.yml) 点击 **Run workflow**。默认使用 Preview 和 `suite=regression`，三个争议市场 ID 都留空时执行常规回归。Production 回归可用 `access_only` 只做预检。
 
-**发版争议回归**使用仍在公示窗内的 Preview 自营市场。`dispute_market_id` 填 CI 账号有持仓的市场，`dispute_no_position_market_id` 填同一账号无持仓的市场。Allure 分别显示匿名、已登录有持仓和已登录无持仓的争议资格。各场景按对应市场 ID 执行，留空时记录跳过原因。
+**发版争议回归**的 `dispute_market_id` 填 CI 账号有持仓且仍在公示窗内的 Preview 自营市场。`dispute_no_position_market_id` 可指定同一账号无持仓且已公布结果的市场。Allure 记录对应账号的争议资格。手动指定市场时，各场景按对应的市场 ID 执行，留空时记录跳过原因。
 
-日常 Preview CI 会从当前账号的自营持仓里选择一个处于第一轮或第二轮争议的市场，核对争议入口禁用、拒绝原因和对应轮次的历史记录。没有匹配市场，或接口结果不符合预期时，Allure 会记录跳过及原因。匿名、有持仓和无持仓的公示窗资格用例仍在发版回归时手动执行。
+日常 Preview CI 会使用 `ci.yaml` 中的 `market_cases.dispute_no_position.market_id`（`4059055`），核对已登录账号无持仓时 `dispute-info` 禁用争议，并明确返回无持仓原因。CI 还会从当前账号的自营持仓里选择一个处于第一轮或第二轮争议的市场，核对重复发起资格和对应轮次的历史记录。后一场景没有匹配市场或接口结果不符合预期时，Allure 会记录跳过及原因。
 
 手动指定 `disputed_market_id` 时，用例对该市场做严格校验。三个市场输入可以分别填写，也可以同轮填写。运行结果见该轮的 Actions Artifacts。
 
@@ -186,7 +186,7 @@ B3 专用数据、M04/M05 场景与验收证据见 [B3 Preview 验收清单](doc
 
 显式指定的自营纯 Credit 场景通过 `BUZZING_TRADE_BACKEND` 加载对账支持库，checkout 固定到 `04bdad8214319d1d7a8a8d4651c5e1219f94992a`。场景使用本轮 CI 账号登录，批次也必须分配给该账号。
 
-**自营限价日常 CI。** 首轮从 Volume 首页返回的活跃自营事件随机选样，并选择该事件累计成交量 `volume_clob` 最高的子市场。全成使用 3 U 含费预算，以所选方向最新成交价按价格档位取整为限价。部分成交使用最新成交价对应的限价，将限价以内全部可吃卖盘的金额加 1 U，默认单笔上限为 5 U。缺少符合条件的盘口时，报告记录跳过原因。
+**自营限价日常 CI。** 优先从 Volume 首页返回的活跃自营事件随机选样。未找到合格盘口时，按 Liquidity 排序逐页查找。两个列表都选择事件中累计成交量 `volume_clob` 最高的子市场，Allure 记录实际采用的列表。全成使用 3 U 含费预算，以所选方向最新成交价按价格档位取整为限价。部分成交使用最新成交价对应的限价，将限价以内全部可吃卖盘的金额加 1 U，默认单笔上限为 5 U。两个列表均缺少符合条件的盘口时，报告记录跳过原因。
 
 全成和部分成交场景提交前复核盘口和准备单的份额，成交后按档位核对本单吃掉的委托量，并校验订单历史、持仓及资金。部分成交后撤销本单的剩余委托。零成交撤单场景在卖一以下挂单，Allure 记录挂单前、挂单后与撤单后的冻结额和可用余额。
 

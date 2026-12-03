@@ -5,7 +5,7 @@ from uuid import UUID
 import allure
 import pytest
 
-from function.api_client import create_client, preview_submit_alert_handler
+from function.api_client import create_client, preview_submit_error_handler
 from function.identity import get_test_jwt
 from function.settings import full_preview_required, get_environment, get_test_account, load_test_data
 
@@ -17,22 +17,24 @@ PREVIEW_SUBMIT_ALERT_TITLE = "测试环境测试金额不足（疑似）"
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item):
-    def report_alert(details):
-        session = item.session
-        if PREVIEW_SUBMIT_ALERT_KEY in session.stash:
-            return
-        message = f"{PREVIEW_SUBMIT_ALERT_TITLE}，{details['alert_reason']}"
-        session.stash[PREVIEW_SUBMIT_ALERT_KEY] = message
-        session.shouldstop = message
-        allure.dynamic.tag(PREVIEW_SUBMIT_ALERT_TITLE)
-        allure.attach(json.dumps(details, ensure_ascii=False, indent=2), PREVIEW_SUBMIT_ALERT_TITLE,
-                      allure.attachment_type.JSON)
+    def report_submit_error(details):
+        title = "下单提交失败诊断"
+        if alert_reason := details.get("alert_reason"):
+            session = item.session
+            if PREVIEW_SUBMIT_ALERT_KEY in session.stash:
+                return
+            title = PREVIEW_SUBMIT_ALERT_TITLE
+            message = f"{title}，{alert_reason}"
+            session.stash[PREVIEW_SUBMIT_ALERT_KEY] = message
+            session.shouldstop = message
+            allure.dynamic.tag(title)
+        allure.attach(json.dumps(details, ensure_ascii=False, indent=2), title, allure.attachment_type.JSON)
 
-    token = preview_submit_alert_handler.set(report_alert)
+    token = preview_submit_error_handler.set(report_submit_error)
     try:
         return (yield)
     finally:
-        preview_submit_alert_handler.reset(token)
+        preview_submit_error_handler.reset(token)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -115,16 +117,20 @@ def pytest_collection_modifyitems(config, items):
             continue
         dispute = item.get_closest_marker("manual_dispute")
         if dispute is not None:
+            skip_reason = "自营市场争议仅在发版回归准备好数据后手动执行"
             if dispute.args == ("already_open",):
                 skip_dispute = disputed_market_id is None and (
                     environment != "preview" or dispute_market_id is not None or no_position_market_id is not None
                 )
             elif dispute.args == ("no_position",):
-                skip_dispute = no_position_market_id is None
+                skip_dispute = no_position_market_id is None and (
+                    environment != "preview" or dispute_market_id is not None or disputed_market_id is not None
+                )
+                skip_reason = "无持仓争议资格在 Preview 常规回归或指定无持仓市场时执行"
             else:
                 skip_dispute = dispute_market_id is None
             if skip_dispute:
-                item.add_marker(pytest.mark.skip(reason="自营市场争议仅在发版回归准备好数据后手动执行"))
+                item.add_marker(pytest.mark.skip(reason=skip_reason))
         if item.get_closest_marker("b3_fixture"):
             fixture_trades.append(item)
         elif not item.get_closest_marker("m03_case"):
@@ -147,8 +153,11 @@ def dispute_market_id(pytestconfig):
 
 
 @pytest.fixture
-def dispute_no_position_market_id(pytestconfig):
-    return pytestconfig.getoption("--dispute-no-position-market-id")
+def dispute_no_position_market_id(pytestconfig, test_data):
+    market_id = pytestconfig.getoption("--dispute-no-position-market-id")
+    if market_id is not None:
+        return market_id
+    return test_data["market_cases"]["dispute_no_position"]["market_id"]
 
 
 @pytest.fixture
@@ -236,7 +245,7 @@ def run_trade(pytestconfig, request, trade_buy_results):
             "volume_limit_depth_rechecked", "volume_limit_fills_checked",
         }
         evidence_fields = {
-            "stage", "eligible_quantity_raw", "best_ask", "best_bid", "balance_raw", "buying_power_raw",
+            "stage", "sort_by", "eligible_quantity_raw", "best_ask", "best_bid", "balance_raw", "buying_power_raw",
             "expected_buy_limit", "expected_sell_limit", "plan_id", "logical_order_id", "signing_route",
             "order_id", "order_hash", "ordered_raw", "quantity_raw", "remaining_raw", "quote_raw", "fee_raw",
             "cash_raw", "cash_frozen_raw", "position_raw", "available_shares_raw", "position_frozen_raw",

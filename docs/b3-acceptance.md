@@ -33,7 +33,7 @@ Cash 代签覆盖外部场所正常下单，自有 Cash 覆盖客户端签名校
 
 | 场景键 | 数据准备 |
 |---|---|
-| `buzzing_plan` | 可选指定活跃自营盘口，预算上限 3 U。全量 Preview 首轮未配置时，从 Volume 选择有足够卖盘与购买力的活跃自营二元盘口，按当轮卖一和 2 U 预算生成计划。缺可用盘口或准备单返回服务端代签时，Allure 记录跳过原因。 |
+| `buzzing_plan` | 可选指定活跃自营盘口，预算上限 3 U。全量 Preview 首轮未配置时，先查 Volume 首页，缺少合格盘口时逐页查询 Liquidity，按合格盘口的卖一和 2 U 预算生成计划。Allure 记录选样来源。缺可用盘口或准备单返回服务端代签时，Allure 记录跳过原因。 |
 | `polymarket_partial` | 专用外部测试盘口和已授权的 Cash 钱包，预置足额 pUSD。额外填 `opposing_shares_raw`，限价内对手单合计必须正好等于这个值且低于本轮订单份额。 |
 | `polymarket_credit` | CI 账号有足额且适用于 Polymarket 的 Credit。填本轮允许使用的 `batch_ids` 字符串数组。 |
 | `polymarket_mixed` | 可用 Credit 低于预算，余额足以覆盖剩余 Cash 腿，钱包已授权代签且现有 pUSD 足够。填 `batch_ids`。 |

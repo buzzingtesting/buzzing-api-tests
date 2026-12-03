@@ -148,6 +148,10 @@ market_cases:
       page: 1
       page_size: 20
 
+  # settlement：CI 账号无持仓的长期争议资格样本
+  dispute_no_position:
+    market_id: 4059055
+
   # limit_order：账户订单历史
   order_history:
     params:

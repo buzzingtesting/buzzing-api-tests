@@ -116,15 +116,14 @@ def test_dispute_rejects_user_without_position(authenticated_api_client, dispute
     allure.dynamic.parameter("市场 ID", market_id)
     get_session_user_id(authenticated_api_client)
 
-    request_time = int(time())
     info = expect_dispute_info(get_dispute_info(authenticated_api_client, market_id), market_id)
     attach("无持仓账号的争议资格", {"market_id": market_id, **{field: info[field] for field in DISPUTE_FIELDS}})
 
-    assert info["dispute_window_ends_at"] > request_time, "指定市场须处于争议窗口内"
     assert info["proposed_result"], "指定市场须已公示结果"
+    assert not info.get("position_check_error"), "争议资格接口应成功核对持仓"
     assert info["has_user_position"] is False, "无持仓回归账号须在指定市场没有仓位"
     assert info["can_dispute"] is False, "已登录的无持仓用户应没有争议资格"
-    assert info["dispute_reason"].strip(), "无争议资格时应说明原因"
+    assert info["dispute_reason"] == "You must hold a position in this market to dispute", "应明确因无持仓而禁用争议"
 
 
 def find_disputed_market_id(client, uid):
