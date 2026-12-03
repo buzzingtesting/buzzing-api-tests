@@ -40,7 +40,7 @@ def test_market_event_list(api_client, sort_by, sort_label):
             status=200,
             schema=MARKET_EVENT_PAGE_SCHEMA,
         )
-        assert len(page["items"]) <= page_size
+        assert 1 <= len(page["items"]) <= page_size
 
 
 @allure.title("市场事件列表按游标查询下一页")

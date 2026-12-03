@@ -1,10 +1,11 @@
 import imaplib
+import logging
 import os
 import re
 import ssl
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from email import policy
 from email.parser import BytesParser
 from getpass import getpass
@@ -16,6 +17,7 @@ from function.settings import get_environment
 
 GMAIL_PASSWORD_FILE = Path(__file__).resolve().parents[1] / ".local" / "gmail_app_password"
 CI_GMAIL_PASSWORD_FILE = GMAIL_PASSWORD_FILE.with_name("gmail_app_password_ci")
+logger = logging.getLogger(__name__)
 
 
 class _EmailText(HTMLParser):
@@ -28,19 +30,48 @@ class _EmailText(HTMLParser):
 
 
 @contextmanager
-def open_gmail(email_address, app_password):
-    """用测试邮箱的应用专用密码连接 Gmail，收件箱以只读方式打开。"""
-    with imaplib.IMAP4_SSL(
+def _gmail_connection():
+    mailbox = imaplib.IMAP4_SSL(
         "imap.gmail.com", ssl_context=ssl.create_default_context(), timeout=15
-    ) as mailbox:
-        try:
-            mailbox.login(email_address, app_password)
-        except imaplib.IMAP4.error:
-            raise RuntimeError("Gmail 登录失败，请检查该测试邮箱的应用专用密码") from None
-        status, _ = mailbox.select("INBOX", readonly=True)
-        if status != "OK":
-            raise RuntimeError("无法以只读方式打开 Gmail 收件箱")
+    )
+    try:
         yield mailbox
+    finally:
+        try:
+            if mailbox.state != "LOGOUT":
+                mailbox.logout()
+        except (imaplib.IMAP4.error, OSError) as error:
+            logger.warning("Gmail IMAP LOGOUT 失败，关闭本次连接（%s）", type(error).__qualname__)
+        finally:
+            if mailbox.socket().fileno() != -1:
+                with suppress(OSError):
+                    mailbox.shutdown()
+
+
+@contextmanager
+def open_gmail(email_address, app_password):
+    """用独立 IMAP 连接登录，并以只读方式打开收件箱。"""
+    for retry_delay in (5, 15, 0):
+        with _gmail_connection() as mailbox:
+            try:
+                mailbox.login(email_address, app_password)
+            except imaplib.IMAP4.error as error:
+                message = str(error).upper()
+                saturated = "TOO MANY SIMULTANEOUS CONNECTIONS" in message
+                response = re.search(r"\[(ALERT|AUTHENTICATIONFAILED|AUTHORIZATIONFAILED|UNAVAILABLE)\]", message)
+                detail = response.group(0) if response else "响应码未知"
+                if saturated:
+                    detail += " Too many simultaneous connections"
+                if not saturated or not retry_delay:
+                    raise RuntimeError(f"Gmail IMAP 登录失败（{type(error).__qualname__}，{detail}）") from None
+            else:
+                status, _ = mailbox.select("INBOX", readonly=True)
+                if status != "OK":
+                    raise RuntimeError("无法以只读方式打开 Gmail 收件箱")
+                yield mailbox
+                return
+        logger.warning("Gmail IMAP 连接数已达上限（%s），%d 秒后重试登录", detail, retry_delay)
+        time.sleep(retry_delay)
 
 
 def next_mail_uid(mailbox):

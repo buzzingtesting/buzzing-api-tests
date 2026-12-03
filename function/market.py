@@ -25,7 +25,7 @@ MARKET_EVENT_PAGE_SCHEMA = {
     "type": "object",
     "required": ["items"],
     "properties": {
-        "items": MARKET_EVENT_ITEMS_SCHEMA,
+        "items": {**MARKET_EVENT_ITEMS_SCHEMA, "minItems": 0},
         "has_more": {"type": "boolean"},
     },
     "if": {"required": ["has_more"], "properties": {"has_more": {"const": True}}},
@@ -55,7 +55,7 @@ def list_market_events(client, *, params=None):
 
 
 def iter_market_events(client, list_params):
-    """按需翻页，逐条返回市场事件。末页可省略游标和 has_more。"""
+    """按需翻页，逐条返回市场事件。空页有下一页时继续查找。"""
     params = dict(list_params)
     seen_cursors = set()
     while True:
@@ -191,22 +191,34 @@ def get_sports_match_detail(client, match_id, *, params):
 
 def load_binary_orderbook_market(api_client, list_params):
     """从市场列表选取独立二元市场并核对 Orderbook 详情。"""
-    with allure.step("从本轮市场列表选取尚未结束的独立二元市场"):
-        now = time()
-        listed_event = find_market_event(
-            api_client,
-            list_params,
-            lambda event: (
-                event.get("type") == "orderbook"
-                and is_open_market_event(event, now)
-                and is_single_binary_market_event(event)
-            ),
+    def matches(event):
+        return (
+            event.get("type") == "orderbook"
+            and is_open_market_event(event, time())
+            and is_single_binary_market_event(event)
         )
-        assert listed_event is not None, "市场列表中未找到尚未结束的独立二元市场"
-        event_id = int(listed_event["id"])
-        listed_market = listed_event["markets"][0]
-        market_id = int(listed_market["market"]["id"])
-        attach_market_sample(listed_event, market_id=market_id)
+
+    searches = [list_params]
+    if list_params.get("sort_by") != "newest":
+        fallback = {**list_params, "sort_by": "newest"}
+        fallback.pop("cursor", None)
+        searches.append(fallback)
+
+    with allure.step("从本轮市场列表选取尚未结束的独立二元市场"):
+        for params in searches:
+            sort_by = params.get("sort_by", "默认排序")
+            with allure.step(f"按 {sort_by} 排序逐页查找"):
+                listed_event = find_market_event(api_client, params, matches)
+                if listed_event is not None:
+                    event_id = int(listed_event["id"])
+                    listed_market = listed_event["markets"][0]
+                    market_id = int(listed_market["market"]["id"])
+                    attach_market_sample(listed_event, market_id=market_id)
+                    break
+                allure.attach("已查到最后一页，未找到合格样本", name="选样结果",
+                              attachment_type=allure.attachment_type.TEXT)
+        else:
+            raise AssertionError("市场列表已翻至末页，仍未找到尚未结束的自营独立二元市场")
 
     with allure.step("查询 Orderbook 事件并核对市场、选项归属和最优报价字段"):
         book = expect_native(
