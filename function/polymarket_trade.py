@@ -5,6 +5,8 @@ from random import sample
 from re import fullmatch, search
 from time import monotonic, sleep, time
 
+import pytest
+
 from function.api_client import request
 from function.funds import get_buying_power
 from function.identity import get_session_user_id
@@ -63,9 +65,9 @@ def read_btc_trade_wallet(client):
     return uid, signer, maker
 
 
-def select_btc_market(client, run, record, list_params, *, asset="BTC"):
+def _iter_loop_market_matches(client, run, list_params, asset):
     approved = set(run.market_ids) if asset == "BTC" else set()
-    candidates = {}
+    seen = set()
     for event in iter_market_events(client, list_params):
         if (event.get("type") != SOURCE or not search(ASSET_TITLES[asset], event["title"].upper())
                 or not event.get("cadence") or event.get("is_sport") or event.get("is_props")
@@ -73,16 +75,24 @@ def select_btc_market(client, run, record, list_params, *, asset="BTC"):
             continue
         listed = event["markets"][0]
         market_id = str(listed["market"]["id"])
-        if not approved or market_id in approved:
-            candidates[market_id] = (event, listed)
-            if approved == candidates.keys():
-                break
+        if market_id in seen or (approved and market_id not in approved):
+            continue
+        seen.add(market_id)
+        yield event, listed
+        if approved and seen == approved:
+            return
 
+
+def iter_btc_market_candidates(client, run, record, list_params, *, asset="BTC"):
     closures = []
-    for market_id in sample(list(candidates), len(candidates)):
-        event, listed = candidates[market_id]
+    budget = Decimal(shares(run.budget_raw))
+    found_eligible = False
+    candidate_count = 0
+    for event, listed in _iter_loop_market_matches(client, run, list_params, asset):
+        candidate_count += 1
+        market_id = str(listed["market"]["id"])
         selected = dict(asset=asset, end_time=int(event["end_time"]), event_id=event["id"], market_id=market_id,
-                        title=event["title"], cadence=event["cadence"])
+                        title=event["title"], cadence=event["cadence"], list_source="Loop")
         children = expect_json(list_event_markets(client, event["id"]), 200)["markets"]
         if len(children) != 1 or str(children[0]["market"]["id"]) != market_id:
             raise ValueError(f"市场 {market_id} 的详情与列表不一致")
@@ -96,29 +106,34 @@ def select_btc_market(client, run, record, list_params, *, asset="BTC"):
             raise ValueError(f"市场 {market_id} 的条件 ID 或结果选项与列表不一致")
         if reason := market_closed_reason(market):
             closures.append(MarketClosed(selected, "市场预检", reason))
-            record(stage="market_ineligible", market_id=market_id, reason=reason)
+            record(stage="market_ineligible", market_id=market_id, list_source="Loop", reason=reason)
             continue
         if set(options) != set(BTC_OUTCOMES):
-            record(stage="market_ineligible", market_id=market_id, reason="市场缺少 UP/DOWN 选项")
+            record(stage="market_ineligible", market_id=market_id, list_source="Loop", reason="市场缺少 UP/DOWN 选项")
             continue
         outcomes = (run.outcome,) if run.outcome else sample(BTC_OUTCOMES, len(BTC_OUTCOMES))
         for outcome in outcomes:
             token_id = options[outcome]
             eligible_quote = read_eligible_quote(client, token_id, run.price)
-            if eligible_quote < Decimal(run.budget_raw).scaleb(-6):
-                record(stage="market_ineligible", market_id=market_id, outcome=outcome,
+            if eligible_quote < budget:
+                record(stage="market_ineligible", market_id=market_id, outcome=outcome, list_source="Loop",
                        reason="预检价格范围内的卖盘不足以覆盖买入预算")
                 continue
             if not is_open_market_event(event, time()):
                 closures.append(MarketClosed(selected, "市场预检", "已达到市场结束时间"))
                 break
-            selected.update(outcome=outcome, condition_id=condition_id, position_id=token_id, eligible_quote=str(eligible_quote))
-            record(stage="market_selected", **selected)
-            return selected, event.get("neg_risk") is True
+            found_eligible = True
+            yield (
+                dict(selected, outcome=outcome, condition_id=condition_id, position_id=token_id,
+                     eligible_quote=str(eligible_quote)),
+                event.get("neg_risk") is True,
+            )
 
-    if closures and len(closures) == len(candidates):
+    if found_eligible:
+        return
+    if closures and len(closures) == candidate_count:
         raise closures[-1]
-    raise ValueError(f"Volume 列表中找到 {len(candidates)} 个 {asset} 二元循环候选，未找到足够的可执行卖盘")
+    pytest.skip(f"Loop 列表检查了 {candidate_count} 个 {asset} 二元循环候选，未找到足够的可执行卖盘")
 
 
 def market_closed_reason(market):
@@ -195,10 +210,27 @@ def check_cash_buy_capacity(client, run, selected, signer, record):
 
 
 def execute_btc_buy(client, run, uid, signer, maker, record, list_params, *, asset="BTC"):
-    selected, neg_risk = select_btc_market(client, run, record, list_params, asset=asset)
-    check_cash_buy_capacity(client, run, selected, signer, record)
+    budget = Decimal(shares(run.budget_raw))
+    for selected, neg_risk in iter_btc_market_candidates(client, run, record, list_params, asset=asset):
+        run.check_window()
+        check_cash_buy_capacity(client, run, selected, signer, record)
+        before_buy, _ = read_cash_position(client, uid, selected)
+        # Prepare may fund the external wallet. Try another candidate only while all requests were read-only.
+        try:
+            ensure_market_trading(client, selected, "下单准备前复核", refresh=True)
+        except MarketClosed as error:
+            record(stage="market_ineligible", **selected, reason=error.reason)
+            continue
+        current_quote = read_eligible_quote(client, selected["position_id"], run.price)
+        record(stage="btc_buy_depth_rechecked", **dict(selected, eligible_quote=str(current_quote)),
+               initial_eligible_quote=selected["eligible_quote"], budget=str(budget))
+        if current_quote >= budget:
+            selected["eligible_quote"] = str(current_quote)
+            break
+    else:
+        pytest.skip(f"{asset} 候选在下单准备前已关闭，或卖盘不足以覆盖 {budget:f} U 预算")
 
-    before_buy, _ = read_cash_position(client, uid, selected)
+    record(stage="market_selected", **selected)
     record(stage="cash_baseline", **selected, position_raw=before_buy)
     payload = {"side": "BUY", "total_budget": str(run.budget_raw)}
     fill = execute_polymarket_order(client, run, uid, signer, maker, record, selected, neg_risk, payload)

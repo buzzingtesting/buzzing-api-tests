@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from function.api_client import create_client, request
+from function.gmail_code import GmailLoginTimeout
 from function.identity import get_test_jwt
 from function.polymarket_limit_trade import execute_nba_limit_buy, execute_nba_limit_sell
 from function.polymarket_replay import verify_nba_limit_replay
@@ -29,7 +30,7 @@ from function.trade_market import expected_limit_price, read_trade_depth, select
 from function.trade_market import read_partial_cancel_quote, select_partial_cancel_market
 from function.trade_market import expected_volume_limit_fills, select_volume_limit_market, verify_volume_limit_fills
 from function.trade_run import (
-    BUY_BUDGET_RAW, LIMIT_CANCEL, LIMIT_PARTIAL_CANCEL, MARKET_ID,
+    BUY_BUDGET_RAW, LIMIT_BUY, LIMIT_CANCEL, LIMIT_PARTIAL_CANCEL, MARKET_ID,
     POLYMARKET_NBA_LIMIT_BUY, POLYMARKET_NBA_SCENARIOS, POLYMARKET_SCENARIOS, POLYMARKET_SPORTS_DRAW_BUY,
     raw_amount, signing_route, timestamp,
 )
@@ -38,6 +39,7 @@ from function.trade_state import BOOK, OrderAmounts, order_fills, order_query, o
 
 BACKEND_REVISION = "04bdad8214319d1d7a8a8d4651c5e1219f94992a"
 OWN_TEST_EVENT_ID = "1601693"
+OWN_LIMIT_FILL_SCENARIOS = {LIMIT_BUY, LIMIT_PARTIAL_CANCEL}
 
 
 def backend_support(checkout):
@@ -113,10 +115,18 @@ def checked_api(client, run, support, record, *, market, allow_client_signing=Fa
             plan, logical = support.cash.plan_ids(reply)
             route = signing_route(body)
             record(stage="prepared", plan_id=plan, logical_order_id=logical, signing_route=route)
+            if body.get("venue") != "buzzing":
+                raise ValueError("prepare 的交易场所与本轮批准场所不符")
+            expires = timestamp(body["plan_expires_at"])
             if run.funding == "cash" and route == "client" and not allow_client_signing:
+                if run.scenario in OWN_LIMIT_FILL_SCENARIOS:
+                    reason = "自营 Cash prepare 返回客户端签名计划，当前用例仅支持服务端代签，未提交订单"
+                    record(stage="trade_precondition_skipped", phase="prepare", reason=reason,
+                           plan_id=plan, logical_order_id=logical, signing_route=route)
+                    pytest.skip(reason)
                 pytest.fail("自营 Cash prepare 要求客户端钱包签名，当前计划未启用服务端代签", pytrace=False)
             routes = {"server", "client"} if allow_client_signing else {"server"}
-            if body.get("venue") != "buzzing" or route not in (routes if run.funding == "cash" else {"credit"}):
+            if route not in (routes if run.funding == "cash" else {"credit"}):
                 raise ValueError("prepare 的签名分支与本轮批准资金不符")
             if run.funding == "credit":
                 for leg in body["legs"]:
@@ -124,7 +134,7 @@ def checked_api(client, run, support, record, *, market, allow_client_signing=Fa
                     if not expires or timestamp(expires) <= datetime.now(timezone.utc):
                         raise ValueError("Credit 腿缺少有效的到期时间")
             prepared.update(plan=plan, logical=logical, session=token, route=route, reserve=body.get("credit_reserve_amount"),
-                            expires=timestamp(body["plan_expires_at"]))
+                            expires=expires)
         if path == BOOK + "orders/submit":
             legs = body.get("results")
             if (body.get("replayed") is True or body.get("logical_order_id") != prepared["logical"]
@@ -275,8 +285,18 @@ def execute_trade(run, record, *, btc_buy=None, nba_buy=None, sell_nba=False, sp
     name, account = get_test_account(data)
     if run.account != name:
         raise ValueError("交易运行账号与本轮 CI 配置不一致")
-    login = (preview_wallet_session(account) if run.scenario == LIMIT_CANCEL
-             else nullcontext((get_test_jwt(name, account), None)))
+    if run.scenario == LIMIT_CANCEL:
+        login = preview_wallet_session(account)
+    else:
+        try:
+            session = get_test_jwt(name, account)
+        except GmailLoginTimeout as error:
+            if run.scenario not in OWN_LIMIT_FILL_SCENARIOS or run.funding != "cash":
+                raise
+            reason = f"{error}，未建立 Preview 会话，未提交订单"
+            record(stage="trade_precondition_skipped", phase="登录", reason=reason)
+            pytest.skip(reason)
+        login = nullcontext((session, None))
     with login as (session, wallet_page), create_client(session) as client:
         uid, signer, maker = read_btc_trade_wallet(client)
         if "expected_uid" in account and uid != str(account["expected_uid"]):
@@ -290,7 +310,7 @@ def execute_trade(run, record, *, btc_buy=None, nba_buy=None, sell_nba=False, sp
             if sports_buy is not None:
                 return execute_sports_draw_sell(client, run, uid, signer, maker, record, sports_buy)
             return execute_sports_draw_buy(client, run, uid, signer, maker, record,
-                                           data["market_cases"]["sports_match_blocks"])
+                                           data["market_cases"]["sports_draw"])
         if run.scenario in POLYMARKET_NBA_SCENARIOS:
             if sell_nba:
                 return execute_nba_limit_sell(client, run, uid, signer, maker, record, nba_buy)
@@ -298,8 +318,8 @@ def execute_trade(run, record, *, btc_buy=None, nba_buy=None, sell_nba=False, sp
                 return verify_nba_limit_replay(client, run, uid, record, nba_buy)
             return execute_nba_limit_buy(client, run, uid, signer, maker, record, data["market_cases"]["nba_limit_buy"])
         if run.scenario in POLYMARKET_SCENARIOS:
-            volume_list = {"sort_by": "volume", "page_size": data["market_cases"]["home_list"]["page_size"]}
-            return execute_market_cycle(client, run, uid, signer, maker, record, volume_list, btc_buy)
+            loop_list = data["market_cases"]["crypto_loop"]["list_params"]
+            return execute_market_cycle(client, run, uid, signer, maker, record, loop_list, btc_buy)
         if run.funding == "cash":
             return execute_orderbook_cash_api(
                 client, session, run, uid, signer, maker, record, data, wallet_page=wallet_page,

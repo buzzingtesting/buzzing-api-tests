@@ -232,7 +232,8 @@ def run_trade(pytestconfig, request, trade_buy_results):
             "partial_quote_selected", "partial_quote_ineligible", "partial_quote_rechecked", "partial_quote_moved",
             "partial_fill_observed", "cash_frozen", "cancel_attempt", "cancel_receipt_checked", "reconciled", "limit_views_checked",
             "cash_available_checked_after_cancel",
-            "market_history_checked", "market_selected", "btc_fill_confirmed", "btc_confirmation_timeout",
+            "market_history_checked", "market_selected", "btc_buy_depth_rechecked",
+            "btc_fill_confirmed", "btc_confirmation_timeout",
             "btc_half_sell_confirmed", "btc_remaining_sell_confirmed", "btc_sell_position_checked", "market_fallback",
             "nba_limit_quote_skipped", "nba_limit_depth_checked", "nba_limit_buy_confirmed",
             "nba_limit_sell_quote", "nba_limit_half_sell_confirmed", "nba_limit_remaining_sell_confirmed",
@@ -242,6 +243,7 @@ def run_trade(pytestconfig, request, trade_buy_results):
             "sports_draw_fill_confirmed", "sports_draw_position_checked", "sports_draw_history_checked",
             "sports_draw_sell_ready", "sports_draw_sell_plan_checked", "sports_draw_sell_confirmed", "sports_draw_sell_history_checked",
             "sports_draw_sell_reconciled",
+            "own_limit_candidate_excluded", "trade_precondition_skipped",
             "volume_limit_depth_rechecked", "volume_limit_fills_checked",
         }
         evidence_fields = {
@@ -253,6 +255,8 @@ def run_trade(pytestconfig, request, trade_buy_results):
             "status", "onchain_status", "history_status", "elapsed_seconds", "filled_quantity", "filled_quote",
             "remaining_quantity", "source", "side", "order_type", "funding_source", "budget",
             "event_id", "market_id", "condition_id", "position_id", "title", "cadence", "outcome", "eligible_quote",
+            "match_id", "list_page", "list_source",
+            "initial_eligible_quote",
             "buy_logical_order_id", "bought_shares", "requested_shares", "sold_shares", "remaining_bought_shares",
             "position_before_buy", "position_before_sell", "position_after_sell", "position_before_buy_raw",
             "asset", "fallback_asset", "phase", "reason", "end_time", "timeout_seconds",
@@ -267,6 +271,7 @@ def run_trade(pytestconfig, request, trade_buy_results):
         }
         attachment_titles = {
             "market_selected": "本轮选中市场",
+            "btc_buy_depth_rechecked": "BTC 下单准备前的卖盘复核",
             "partial_quote_selected": "自营卖一价、成交参考价与报价金额",
             "partial_quote_ineligible": "自营卖盘超出单笔上限",
             "partial_quote_rechecked": "提交前复核卖一与下单份额",
@@ -303,6 +308,8 @@ def run_trade(pytestconfig, request, trade_buy_results):
             "sports_draw_sell_confirmed": "Moneyline Draw 市价卖出成交",
             "sports_draw_sell_history_checked": "Moneyline Draw 卖单历史与手续费",
             "sports_draw_sell_reconciled": "Moneyline Draw 卖出后持仓与到账",
+            "own_limit_candidate_excluded": "自营限价候选排除原因",
+            "trade_precondition_skipped": "交易前置条件未满足",
             "volume_limit_depth_rechecked": "提交前自营盘口与预期吃单量",
             "volume_limit_fills_checked": "自营盘口预期与实际成交明细",
             "cancel_receipt_checked": "自营撤单回执与订单终态",

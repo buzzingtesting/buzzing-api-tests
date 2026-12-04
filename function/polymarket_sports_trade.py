@@ -29,13 +29,32 @@ from function.response_checks import expect_json
 from function.trade_run import raw_amount, timestamp
 
 
+def _soccer_matches(client, list_params):
+    page_number = list_params["page"]
+    seen = set()
+    while True:
+        params = {**list_params, "page": page_number}
+        page = expect_json(list_sports_matches(client, params=params), 200)
+        if page["page"] != page_number or not 0 < page["page_size"] or page["total"] < 0:
+            raise ValueError("足球列表返回了无效的分页信息")
+        matches = [item["match"] for group in page["groups"] for item in group["matches"]]
+        for match in sample(matches, len(matches)):
+            match_id = match["id"]
+            if match_id not in seen:
+                seen.add(match_id)
+                yield page_number, match
+        if not matches or page_number * page["page_size"] >= page["total"]:
+            return
+        page_number += 1
+
+
 def select_sports_draw(client, run, record, config):
-    page = expect_json(list_sports_matches(client, params=config["list_params"]), 200)
-    matches = [
-        item["match"] for item in page["items"]
-        if item["match"]["status"] == "scheduled" or (item["match"].get("live") or {}).get("is_live") is True
-    ]
-    for match in sample(matches, len(matches)):
+    checked = 0
+    budget = Decimal(shares(run.budget_raw))
+    for page_number, match in _soccer_matches(client, config["list_params"]):
+        checked += 1
+        if match["status"] != "scheduled" and (match.get("live") or {}).get("is_live") is not True:
+            continue
         detail = expect_json(get_sports_match_detail(client, match["id"], params=config["detail_params"]), 200)
         if any(detail["match"][key] != match[key] for key in ("id", "event_id")):
             raise ValueError("体育详情的比赛或事件 ID 与列表不一致")
@@ -62,10 +81,11 @@ def select_sports_draw(client, run, record, config):
                 or type(draw.get("is_negrisk")) is not bool):
             raise ValueError("Moneyline Draw 的市场、条件或 Yes 份额与事件详情不一致")
         quote = read_eligible_quote(client, draw["position_id"], Decimal("1"))
-        if quote < Decimal(shares(run.budget_raw)):
+        if quote < budget:
             continue
         selected = {
             "match_id": match["id"],
+            "list_page": page_number,
             "event_id": match["event_id"],
             "market_id": market_id,
             "title": f"{match['home_team']['name']} vs {match['away_team']['name']}",
@@ -77,7 +97,7 @@ def select_sports_draw(client, run, record, config):
         }
         record(stage="market_selected", **selected)
         return selected, draw["is_negrisk"]
-    pytest.skip(f"体育列表 {len(page['items'])} 场比赛中没有可按 1.3 U 买入的 Moneyline Draw")
+    pytest.skip(f"足球列表检查了 {checked} 场比赛，没有可按 {budget.normalize():f} U 买入的 Moneyline Draw")
 
 
 def verify_sports_draw_history(client, selected, fill, quantity_raw, record, *, side, budget_raw=None):

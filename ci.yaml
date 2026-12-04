@@ -74,8 +74,10 @@ market_cases:
       page_size: 30
       sort_by: 24hr_volume
 
-  own_volume_limit:
-    partial_max_budget_raw: "5000000"
+  crypto_loop:
+    list_params:
+      page_size: 10
+      recurring_only: true
 
   esports_props:
     params:
@@ -118,10 +120,18 @@ market_cases:
     list_params:
       page: 1
       page_size: 20
-    detail_params:
+    detail_params: &sports_match_detail
       layout: blocks
       blocks_version: 1
       lang: en-US
+
+  sports_draw:
+    list_params:
+      group_by: day
+      page: 1
+      page_size: 20
+      sport: soccer
+    detail_params: *sports_match_detail
 
   # orderbook：盘口与购买力
   orderbook_binary:

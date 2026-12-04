@@ -167,7 +167,6 @@ jobs:
           from pathlib import Path
           from uuid import uuid4
 
-          from function.settings import load_test_data
           from function.trade_run import (
               BUY_BUDGET_RAW, CI_TRADE_BUDGETS_RAW, CI_TRADE_SCENARIOS, LIMIT_BUY, LIMIT_PARTIAL_CANCEL,
               OWN_FULL_LIMIT_BUDGET_RAW, OWN_ORDERBOOK_SCENARIOS, OWN_VOLUME_LIMIT_SCENARIOS,
@@ -199,7 +198,7 @@ jobs:
               spec for spec in own_runs
               if spec.get("select_from_volume") is True and spec["scenario"] in OWN_VOLUME_LIMIT_SCENARIOS
           ]
-          own_limits = load_test_data()["market_cases"]["own_volume_limit"]
+          partial_cap = os.environ.get("BUZZING_OWN_PARTIAL_MAX_BUDGET_RAW")
           for scenario in OWN_VOLUME_LIMIT_SCENARIOS:
               if any(spec["scenario"] == scenario for spec in own_runs):
                   continue
@@ -208,14 +207,12 @@ jobs:
                   "scenario": scenario, "funding": "cash", "side": "BUY", "order_type": "LIMIT",
                   "select_from_volume": True,
               }
-              if scenario == LIMIT_PARTIAL_CANCEL:
-                  spec["max_budget_raw"] = (
-                      os.environ.get("BUZZING_OWN_PARTIAL_MAX_BUDGET_RAW") or own_limits["partial_max_budget_raw"]
-                  )
-              else:
+              if scenario != LIMIT_PARTIAL_CANCEL:
                   spec["budget_raw"] = str(OWN_FULL_LIMIT_BUDGET_RAW if scenario == LIMIT_BUY else BUY_BUDGET_RAW)
               own_runs.append(spec)
           for index, spec in enumerate(own_runs, start=len(CI_TRADE_SCENARIOS)):
+              if spec["scenario"] == LIMIT_PARTIAL_CANCEL and partial_cap:
+                  spec.setdefault("max_budget_raw", partial_cap)
               manifest = root / f"trade-{index:02}.json"
               manifest.write_text(json.dumps({
                   **spec, "run_id": str(uuid4()), "environment": "preview", "venue": "buzzing",

@@ -93,6 +93,8 @@ class TradeRun:
     def budget_raw(self):
         if self.selected_budget_raw:
             return self.selected_budget_raw
+        if self.scenario == LIMIT_PARTIAL_CANCEL and (self.select_from_volume or self.partial_budget_cap_raw):
+            return 0
         if self.select_from_volume and self.scenario == LIMIT_BUY:
             return OWN_FULL_LIMIT_BUDGET_RAW
         return CI_TRADE_BUDGETS_RAW.get(self.scenario, BUY_BUDGET_RAW if self.side == "BUY" else 0)
@@ -112,7 +114,7 @@ class TradeRun:
         volume_selection = spec.get("select_from_volume", False)
         if type(volume_selection) is not bool or (volume_selection and scenario not in OWN_VOLUME_LIMIT_SCENARIOS):
             raise ValueError("Volume 动态选样仅适用于自营限价场景")
-        dynamic_partial = scenario == LIMIT_PARTIAL_CANCEL and "max_budget_raw" in spec
+        dynamic_partial = scenario == LIMIT_PARTIAL_CANCEL and (volume_selection or "max_budget_raw" in spec)
         outcome = spec.get("outcome", "" if scenario in POLYMARKET_SCENARIOS or dynamic_partial or volume_selection else None)
         if scenario in POLYMARKET_SCENARIOS:
             outcomes = {
@@ -151,19 +153,21 @@ class TradeRun:
             raise ValueError("纯 Credit 当前使用已核对的固定盘口限价路径")
         partial_budget_cap = 0
         if dynamic_partial:
-            partial_budget_cap = raw_amount(spec["max_budget_raw"])
-            increment = OWN_PARTIAL_EXTRA_RAW if volume_selection else BUY_BUDGET_RAW
-            if (spec.get("funding") != "cash" or partial_budget_cap <= increment
-                    or any(key in spec for key in ("market_id", "market_ids", "limit", "budget_raw",
-                                                   "quantity_raw", "min_price", "max_price"))):
-                raise ValueError("动态部分成交需要 Cash 与大于 2 U 的单笔上限，盘口和实际 Amount 由当轮计算")
+            if "max_budget_raw" in spec:
+                partial_budget_cap = raw_amount(spec["max_budget_raw"])
+                increment = OWN_PARTIAL_EXTRA_RAW if volume_selection else BUY_BUDGET_RAW
+                if partial_budget_cap <= increment:
+                    raise ValueError("max_budget_raw 必须大于本场景预留金额")
+            if (funding != "cash" or any(key in spec for key in ("market_id", "market_ids", "limit", "budget_raw",
+                                                               "quantity_raw", "min_price", "max_price"))):
+                raise ValueError("动态部分成交使用 Cash，盘口和实际 Amount 由当轮计算")
         elif "max_budget_raw" in spec:
             raise ValueError("max_budget_raw 只适用于动态部分成交")
         budget = 0 if dynamic_partial else raw_amount(spec["budget_raw"])
         if volume_selection:
             price, quantity = None, 0
             expected = {LIMIT_BUY: OWN_FULL_LIMIT_BUDGET_RAW, LIMIT_CANCEL: BUY_BUDGET_RAW, LIMIT_PARTIAL_CANCEL: 0}
-            if (funding != "cash" or budget != expected[scenario] or (scenario == LIMIT_PARTIAL_CANCEL and not dynamic_partial)
+            if (funding != "cash" or budget != expected[scenario]
                     or any(key in spec for key in ("market_id", "market_ids", "limit", "quantity_raw", "min_price", "max_price"))):
                 raise ValueError("Volume 自营限价仅使用 Cash，由本轮盘口决定限价")
         elif scenario == POLYMARKET_BTC_BUY:
@@ -236,7 +240,7 @@ def trade_journal(root, run, *, selling=False, nba_replay=False):
             record(stage="start", funding=run.funding, **market_scope, batch_id=run.batch_id,
                    scenario=run.scenario, side="SELL" if selling else run.side, order_type=run.order_type,
                    price=str(run.price) if run.price is not None else None, quantity_raw=run.quantity_raw,
-                   budget_raw=0 if selling or nba_replay or run.partial_budget_cap_raw else run.budget_raw,
+                   budget_raw=0 if selling or nba_replay else run.budget_raw,
                    max_budget_raw=run.partial_budget_cap_raw or None)
             try:
                 yield record

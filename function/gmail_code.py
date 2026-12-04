@@ -20,6 +20,10 @@ CI_GMAIL_PASSWORD_FILE = GMAIL_PASSWORD_FILE.with_name("gmail_app_password_ci")
 logger = logging.getLogger(__name__)
 
 
+class GmailLoginTimeout(TimeoutError):
+    """Gmail IMAP did not respond to the login request."""
+
+
 class _EmailText(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -55,6 +59,8 @@ def open_gmail(email_address, app_password):
         with _gmail_connection() as mailbox:
             try:
                 mailbox.login(email_address, app_password)
+            except TimeoutError:
+                raise GmailLoginTimeout("Gmail IMAP 登录读取超时") from None
             except imaplib.IMAP4.error as error:
                 message = str(error).upper()
                 saturated = "TOO MANY SIMULTANEOUS CONNECTIONS" in message

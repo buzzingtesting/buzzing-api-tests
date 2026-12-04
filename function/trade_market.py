@@ -186,14 +186,24 @@ def limit_ask_quote(levels, limit):
     return int(quote.to_integral_value(rounding=ROUND_CEILING))
 
 
+def _full_fill_limit(levels, budget):
+    eligible_quantity = 0
+    for price, size in levels.items():
+        eligible_quantity += size
+        if price < 1 and eligible_quantity * price >= budget:
+            return price
+    return None
+
+
 def _limit_market_lists(client, list_params, *, shuffle_volume=False):
     volume_params = {**list_params, "sort_by": "volume"}
     volume_events = expect_json(list_market_events(client, params=volume_params), 200)["items"]
     yield "volume", sample(volume_events, len(volume_events)) if shuffle_volume else volume_events
 
-    liquidity_params = {**list_params, "sort_by": "liquidity", "page_size": 100}
-    liquidity_params.pop("cursor", None)
-    yield "liquidity", iter_market_events(client, liquidity_params)
+    for sort_by in ("liquidity", "top_picks"):
+        params = {**list_params, "sort_by": sort_by, "page_size": 100}
+        params.pop("cursor", None)
+        yield sort_by, iter_market_events(client, params)
 
 
 def select_cash_plan_market(client, list_params, budget_raw):
@@ -221,68 +231,102 @@ def select_cash_plan_market(client, list_params, budget_raw):
                 return dict(event_id=str(event["id"]), market_id=str(market["id"]), title=event["title"],
                             condition_id=condition, position_id=token, outcome=outcome, neg_risk=False,
                             limit_price=str(price), sort_by=sort_by)
-    pytest.skip("Volume 和 Liquidity 列表中没有满足盘口和 Cash 预算的活跃自营二元市场")
+    pytest.skip("Volume、Liquidity 和 Top Picks 列表中没有满足盘口和 Cash 预算的活跃自营二元市场")
 
 
 def select_volume_limit_market(client, run, list_params, record):
     checked = []
+    seen = set()
     for sort_by, events in _limit_market_lists(client, list_params, shuffle_volume=True):
         active_count = 0
         for event in events:
             if event.get("type") != "orderbook" or not is_open_market_event(event, time()):
                 continue
+            event_id = str(event["id"])
+            if event_id in seen:
+                continue
+            seen.add(event_id)
             active_count += 1
             selected = _select_limit_from_event(client, run, event, record, sort_by)
             if selected is not None:
                 return selected
-        checked.append(f"{sort_by.title()} 列表 {active_count} 个活跃自营事件")
+        checked.append(f"{sort_by.replace('_', ' ').title()} 列表 {active_count} 个新增活跃自营事件")
     pytest.skip(f"本轮共检查 {'、'.join(checked)}，没有满足盘口和预算的候选")
 
 
 def _select_limit_from_event(client, run, event, record, sort_by):
     detail = read_trade_event(client, event)
-    if detail["event"].get("neg_risk") is not False or not detail["markets"]:
+    event_evidence = dict(sort_by=sort_by, event_id=event["id"], title=event["title"])
+    if detail["event"].get("neg_risk") is not False:
+        record(stage="own_limit_candidate_excluded", **event_evidence, reason="当前自营限价场景要求非 neg-risk 事件")
         return None
-    market = max(detail["markets"], key=lambda item: raw_amount(item.get("volume_clob") or "0"))
-    market_id = str(market["id"])
-    listed = next((row for row in event["markets"] if str(row["market"]["id"]) == market_id), None)
-    if (listed is None or market.get("outcome_kind") != "binary"
-            or market.get("accepting_orders") is not True or market.get("closed") is True):
-        return None
-    checked_trade_options(event, listed, market)
+    listed = {str(row["market"]["id"]): row for row in event["markets"]}
+    markets = sorted(detail["markets"], key=lambda item: raw_amount(item.get("volume_clob") or "0"), reverse=True)
+    for market in markets:
+        market_id = str(market["id"])
+        evidence = dict(event_evidence, market_id=market_id, volume_clob=market.get("volume_clob"))
+        if (market_id not in listed or market.get("outcome_kind") != "binary"
+                or market.get("accepting_orders") is not True or market.get("closed") is True):
+            record(stage="own_limit_candidate_excluded", **evidence, reason="盘口未列出、非二元或当前不接单")
+            continue
+        checked_trade_options(event, listed[market_id], market)
+        selected = _select_limit_from_market(client, run, market, record, evidence)
+        if selected is not None:
+            return selected
+    return None
+
+
+def _select_limit_from_market(client, run, market, record, market_evidence):
     for option in sample(market["options"], len(market["options"])):
-        last_trade_price = option.get("last_trade_price")
-        try:
-            limit = price_amount(last_trade_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        except ValueError:
-            continue
-        if not 0 < limit < 1:
-            continue
         token = option["position_id"]
+        last_trade_price = option.get("last_trade_price")
+        evidence = dict(market_evidence, condition_id=market["condition_id"], position_id=token,
+                        outcome=option["outcome_label"], last_trade_price=last_trade_price)
+        if run.scenario == LIMIT_CANCEL:
+            try:
+                limit = price_amount(last_trade_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            except ValueError:
+                record(stage="own_limit_candidate_excluded", **evidence, reason="缺少有效的最近成交价")
+                continue
+            if not 0 < limit < 1:
+                record(stage="own_limit_candidate_excluded", **evidence, limit_price=str(limit), reason="限价超出有效范围")
+                continue
+
         levels = volume_limit_asks(client, token)
         best_ask = next(iter(levels), None)
-        if run.scenario == LIMIT_CANCEL and best_ask is not None:
+        if run.scenario == LIMIT_BUY:
+            limit = _full_fill_limit(levels, run.budget_raw)
+        elif run.scenario == LIMIT_PARTIAL_CANCEL:
+            limit = best_ask
+        elif best_ask is not None:
             limit = min(limit, best_ask - Decimal("0.01"))
-        if limit <= 0:
+        evidence.update(best_ask=str(best_ask) if best_ask is not None else None,
+                        limit_price=str(limit) if limit is not None else None)
+        if limit is None or not 0 < limit < 1:
+            reasons = {
+                LIMIT_BUY: "有效卖盘不足以全成",
+                LIMIT_PARTIAL_CANCEL: "没有有效的卖一档",
+                LIMIT_CANCEL: "卖一价下方没有有效的挂单价格",
+            }
+            record(stage="own_limit_candidate_excluded", **evidence, reason=reasons[run.scenario])
             continue
         eligible_quantity = sum(size for price, size in levels.items() if price <= limit)
         book_quote = limit_ask_quote(levels, limit)
-        budget = run.budget_raw
-        if run.scenario == LIMIT_BUY and eligible_quantity * limit < budget:
-            continue
+        budget = book_quote + OWN_PARTIAL_EXTRA_RAW if run.scenario == LIMIT_PARTIAL_CANCEL else run.budget_raw
+        evidence.update(eligible_quantity_raw=eligible_quantity, eligible_quote_raw=book_quote, budget_raw=budget)
         if run.scenario == LIMIT_PARTIAL_CANCEL:
-            budget = book_quote + OWN_PARTIAL_EXTRA_RAW
-            if not book_quote or budget > run.partial_budget_cap_raw or eligible_quantity * limit >= budget:
+            cap = run.partial_budget_cap_raw
+            if cap and budget > cap:
+                record(stage="own_limit_candidate_excluded", **evidence, max_budget_raw=cap,
+                       reason="卖一档金额加 1 U 超过配置的单笔上限")
                 continue
+            if cap:
+                evidence["max_budget_raw"] = cap
         power = expect_json(get_buying_power(client, condition_id=market["condition_id"], token_id=token), 200)
         if min(raw_amount(power[key]) for key in ("balance", "buying_power")) < budget:
+            record(stage="own_limit_candidate_excluded", **evidence, reason="可用 Cash 或购买力低于所需预算")
             continue
-        record(stage="market_selected", sort_by=sort_by, event_id=event["id"], market_id=market_id,
-               title=event["title"], condition_id=market["condition_id"], position_id=token, outcome=option["outcome_label"],
-               volume_clob=market["volume_clob"], last_trade_price=last_trade_price,
-               best_ask=str(best_ask) if best_ask is not None else None,
-               limit_price=str(limit), eligible_quantity_raw=eligible_quantity,
-               eligible_quote_raw=book_quote, budget_raw=budget)
+        record(stage="market_selected", **evidence)
         return {"condition_id": market["condition_id"], "token_id": token}, replace(
             run, price=limit, selected_budget_raw=budget,
         )

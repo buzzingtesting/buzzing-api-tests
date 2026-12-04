@@ -18,6 +18,8 @@ REPORT_SUITE_ORDER = (
     "限价单",
     "Position 持仓",
     "市场争议与结算",
+    "Feed",
+    "通知",
 )
 
 
